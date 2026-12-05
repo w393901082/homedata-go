@@ -1,0 +1,32 @@
+name: Build Binaries
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Build for Router (linux/mipsle)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -ldflags="-s -w" -o homedata-mipsle .
+
+      - name: Build for Debian x86_64 (linux/amd64)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o homedata-amd64 .
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: homedata-binaries
+          path: |
+            homedata-mipsle
+            homedata-amd64
