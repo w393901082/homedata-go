@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,23 +74,25 @@ type Stats struct {
 	MonthCost    float64
 	TodayCost    float64
 	CurrentPrice float64
+	DailyCosts   map[string]float64
 }
 
 type DashboardData struct {
-	OK            bool     `json:"ok"`
-	ElectricPrice float64  `json:"electric_price"`
-	TotalKwh      float64  `json:"total_kwh"`
-	YearKwh       float64  `json:"year_kwh"`
-	MonthKwh      float64  `json:"month_kwh"`
-	TodayKwh      float64  `json:"today_kwh"`
-	TotalCost     float64  `json:"total_cost"`
-	YearCost      float64  `json:"year_cost"`
-	MonthCost     float64  `json:"month_cost"`
-	TodayCost     float64  `json:"today_cost"`
-	Temp          *float64 `json:"temp"`
-	Humi          *float64 `json:"humi"`
-	Voltage       *float64 `json:"voltage"`
-	Power         *float64 `json:"power"`
+	OK            bool               `json:"ok"`
+	ElectricPrice float64            `json:"electric_price"`
+	TotalKwh      float64            `json:"total_kwh"`
+	YearKwh       float64            `json:"year_kwh"`
+	MonthKwh      float64            `json:"month_kwh"`
+	TodayKwh      float64            `json:"today_kwh"`
+	TotalCost     float64            `json:"total_cost"`
+	YearCost      float64            `json:"year_cost"`
+	MonthCost     float64            `json:"month_cost"`
+	TodayCost     float64            `json:"today_cost"`
+	DailyCosts    map[string]float64 `json:"daily_costs"`
+	Temp          *float64           `json:"temp"`
+	Humi          *float64           `json:"humi"`
+	Voltage       *float64           `json:"voltage"`
+	Power         *float64           `json:"power"`
 }
 
 func nowCST() time.Time {
@@ -398,7 +401,8 @@ func syncAndReadStats(currentMeterKwh *float64, writeDisk bool) Stats {
 	}
 
 	yearlyKwhMap := make(map[string]float64)
-	var todayKwh, monthKwh float64
+	dailyCosts := make(map[string]float64)
+	var todayKwh, monthKwh, runningYearKwh float64
 
 	for _, item := range store.Records {
 		if len(item.Date) < 10 {
@@ -407,11 +411,24 @@ func syncAndReadStats(currentMeterKwh *float64, writeDisk bool) Stats {
 		yr := item.Date[:4]
 		yearlyKwhMap[yr] += item.DailyKwh
 
+		if yr == yearPrefix {
+			prevYearKwh := runningYearKwh
+			runningYearKwh += item.DailyKwh
+			if strings.HasPrefix(item.Date, monthPrefix) {
+				monthKwh += item.DailyKwh
+				if dayNum, err := strconv.Atoi(item.Date[8:10]); err == nil {
+					dayKey := strconv.Itoa(dayNum)
+					dayCost := roundTo(
+						math.Max(0.0, calcTieredCost(runningYearKwh)-calcTieredCost(prevYearKwh)),
+						2,
+					)
+					dailyCosts[dayKey] = dayCost
+				}
+			}
+		}
+
 		if item.Date == today {
 			todayKwh = item.DailyKwh
-		}
-		if strings.HasPrefix(item.Date, monthPrefix) {
-			monthKwh += item.DailyKwh
 		}
 	}
 
@@ -450,6 +467,7 @@ func syncAndReadStats(currentMeterKwh *float64, writeDisk bool) Stats {
 		MonthCost:    monthCost,
 		TodayCost:    todayCost,
 		CurrentPrice: getCurrentTierPrice(yearKwh),
+		DailyCosts:   dailyCosts,
 	}
 }
 
@@ -476,6 +494,7 @@ func getDashboardData(force bool) DashboardData {
 		YearCost:      stats.YearCost,
 		MonthCost:     stats.MonthCost,
 		TodayCost:     stats.TodayCost,
+		DailyCosts:    stats.DailyCosts,
 		Temp:          hw.Temp,
 		Humi:          hw.Humi,
 		Voltage:       hw.Voltage,
@@ -567,9 +586,11 @@ main{flex:1;min-height:0;margin:0 16px;padding:22px 10px 16px;background:white;b
 .calendar{flex:1;min-height:0;margin:30px 8px 14px;display:flex;flex-direction:column}
 .week,.days{display:grid;grid-template-columns:repeat(7,1fr);justify-items:center}
 .week{padding-bottom:8px;border-bottom:1px solid #f0f1f5;color:#8c939d;font-size:12px}
-.days{flex:1;align-content:space-between;grid-auto-rows:32px;position:relative;padding-top:10px}
-.day{width:32px;height:32px;display:grid;place-items:center;font-size:15px;font-weight:600;border-radius:8px;z-index:1}
-.day.past{color:#c9cdd4}.day.today{border:1px solid #1677ff;color:#1677ff;background:#1677ff0a}
+.days{flex:1;align-content:space-between;grid-auto-rows:38px;position:relative;padding-top:10px}
+.day{width:38px;height:38px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:14px;font-weight:600;line-height:1.1;border-radius:8px;z-index:1}
+.day-cost{font-size:10px;font-weight:400;color:#8c939d;margin-top:2px;line-height:1;font-variant-numeric:tabular-nums}
+.day.past{color:#c9cdd4}.day.past .day-cost{color:#b0b5bd}
+.day.today{border:1px solid #1677ff;color:#1677ff;background:#1677ff0a}.day.today .day-cost{color:#1677ff}
 .poem{flex:none;border-top:1px dashed #ebedf0;padding:14px 8px 0;text-align:center;color:#4e5969;font-size:14px;line-height:1.6}
 @media(max-height:700px){header{padding-top:22px;padding-bottom:48px}#total{margin-bottom:16px}.calendar{margin-top:20px}}
 </style>
@@ -656,18 +677,28 @@ function render(d){
   latest=d;
   applyTierTheme(d.electric_price);
   renderHeader();
+  renderCalendar();
   fmt("temp",d.temp,1);fmt("humi",d.humi,1);fmt("voltage",d.voltage,1);fmt("power",d.power,0);
 }
 function renderCalendar(){
   const now=new Date(),year=now.getFullYear(),month=now.getMonth(),today=now.getDate();
   const offset=(new Date(year,month,1).getDay()+6)%7;
   const count=new Date(year,month+1,0).getDate(),total=Math.ceil((offset+count)/7)*7;
+  const costs=(latest&&latest.daily_costs)||{};
   $("days").innerHTML="";
   for(let i=0;i<total;i++){
     const day=i-offset+1,el=document.createElement("div");
     el.className="day";
     if(day>0&&day<=count){
-      el.textContent=day;
+      const num=document.createElement("span");
+      num.textContent=day;
+      el.appendChild(num);
+      if(costs[day]!==undefined){
+        const costEl=document.createElement("span");
+        costEl.className="day-cost";
+        costEl.textContent=Number(costs[day]).toFixed(2);
+        el.appendChild(costEl);
+      }
       if(day<today)el.classList.add("past");
       if(day===today)el.classList.add("today");
     }
