@@ -75,23 +75,25 @@ type StatsResult struct {
 	MonthCost    float64
 	TodayCost    float64
 	CurrentPrice float64
+	DailyCosts   map[string]float64
 }
 
 type DashboardData struct {
-	OK            bool     `json:"ok"`
-	ElectricPrice float64  `json:"electric_price"`
-	TotalKwh      float64  `json:"total_kwh"`
-	YearKwh       float64  `json:"year_kwh"`
-	MonthKwh      float64  `json:"month_kwh"`
-	TodayKwh      float64  `json:"today_kwh"`
-	TotalCost     float64  `json:"total_cost"`
-	YearCost      float64  `json:"year_cost"`
-	MonthCost     float64  `json:"month_cost"`
-	TodayCost     float64  `json:"today_cost"`
-	Temp          *float64 `json:"temp"`
-	Humi          *float64 `json:"humi"`
-	Voltage       *float64 `json:"voltage"`
-	Power         *float64 `json:"power"`
+	OK            bool               `json:"ok"`
+	ElectricPrice float64            `json:"electric_price"`
+	TotalKwh      float64            `json:"total_kwh"`
+	YearKwh       float64            `json:"year_kwh"`
+	MonthKwh      float64            `json:"month_kwh"`
+	TodayKwh      float64            `json:"today_kwh"`
+	TotalCost     float64            `json:"total_cost"`
+	YearCost      float64            `json:"year_cost"`
+	MonthCost     float64            `json:"month_cost"`
+	TodayCost     float64            `json:"today_cost"`
+	Temp          *float64           `json:"temp"`
+	Humi          *float64           `json:"humi"`
+	Voltage       *float64           `json:"voltage"`
+	Power         *float64           `json:"power"`
+	DailyCosts    map[string]float64 `json:"daily_costs"`
 }
 
 func nowCST() time.Time {
@@ -426,9 +428,10 @@ func syncAndReadStats(currentMeterKwh *float64, writeDisk bool) StatsResult {
 		}
 	}
 
-	// 1. 按自然年汇总各年总用电量
+	// 1. 按自然年汇总各年总用电量，并计算本月过去每日电费
 	yearlyKwhMap := make(map[string]float64)
-	var todayKwh, monthKwh float64
+	dailyCosts := make(map[string]float64)
+	var todayKwh, monthKwh, cumYearKwh float64
 
 	for _, item := range store.Records {
 		if len(item.Date) < 10 {
@@ -437,8 +440,16 @@ func syncAndReadStats(currentMeterKwh *float64, writeDisk bool) StatsResult {
 		yr := item.Date[:4]
 		yearlyKwhMap[yr] += item.DailyKwh
 
-		if yr == yearPrefix && strings.HasPrefix(item.Date, monthPrefix) {
-			monthKwh += item.DailyKwh
+		if yr == yearPrefix {
+			prevCost := calcTieredCost(cumYearKwh)
+			cumYearKwh += item.DailyKwh
+			if strings.HasPrefix(item.Date, monthPrefix) {
+				monthKwh += item.DailyKwh
+				if item.Date < today {
+					dayCost := roundTo(math.Max(0.0, calcTieredCost(cumYearKwh)-prevCost), 2)
+					dailyCosts[item.Date] = dayCost
+				}
+			}
 		}
 		if item.Date == today {
 			todayKwh = item.DailyKwh
@@ -481,6 +492,7 @@ func syncAndReadStats(currentMeterKwh *float64, writeDisk bool) StatsResult {
 		MonthCost:    monthCost,
 		TodayCost:    todayCost,
 		CurrentPrice: getCurrentTierPrice(yearKwh),
+		DailyCosts:   dailyCosts,
 	}
 }
 
@@ -511,6 +523,7 @@ func getDashboardData(force bool) DashboardData {
 		Humi:          hardware.Humi,
 		Voltage:       hardware.Voltage,
 		Power:         hardware.Power,
+		DailyCosts:    stats.DailyCosts,
 	}
 
 	if ok {
@@ -578,7 +591,7 @@ const htmlPage = `<!DOCTYPE html>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>家庭数据看板</title>
     <style>
-* { margin: 0; padding: 0; box-sizing: border-box; }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
 
         :root {
             /* 统一控制：日历到横线的距离 === 横线到古诗词的距离 */
@@ -840,6 +853,7 @@ const htmlPage = `<!DOCTYPE html>
         }
 
         .cal-cell {
+            position: relative;
             width: 32px;
             height: 32px;
             display: flex;
@@ -850,6 +864,20 @@ const htmlPage = `<!DOCTYPE html>
             color: #1f2329;
             font-variant-numeric: tabular-nums;
             border-radius: 8px;
+        }
+
+        /* 过去日期下方的电费（绝对定位，不撑开任何高度） */
+        .cal-cost {
+            position: absolute;
+            top: 27px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-size: 10px;
+            font-weight: 400;
+            line-height: 1;
+            color: #b8bcc4;
+            white-space: nowrap;
+            pointer-events: none;
         }
 
         /* 已过去日期：浅灰弱化 */
@@ -1014,6 +1042,7 @@ const htmlPage = `<!DOCTYPE html>
         setVal('humi-val', d.humi, 1);
         setVal('voltage-val', d.voltage, 1);
         setVal('power-val', d.power, 0);
+        renderMinimalCalendar();
     }
 
     function restoreInstantSnapshot() {
@@ -1036,6 +1065,9 @@ const htmlPage = `<!DOCTYPE html>
         const daysInMonth = new Date(year, month + 1, 0).getDate();
         const totalCells = Math.ceil((startOffset + daysInMonth) / 7) * 7;
 
+        const dailyCosts = (latestData && latestData.daily_costs) ? latestData.daily_costs : {};
+        const monthStr = String(month + 1).padStart(2, '0');
+
         const grid = document.getElementById('cal-days-grid');
         const frag = document.createDocumentFragment();
 
@@ -1051,6 +1083,16 @@ const htmlPage = `<!DOCTYPE html>
                 else if (dayNum === todayDate) cls += ' is-today';
                 cell.className = cls;
                 cell.innerText = dayNum;
+
+                if (dayNum < todayDate) {
+                    const dateKey = year + '-' + monthStr + '-' + String(dayNum).padStart(2, '0');
+                    if (dailyCosts[dateKey] !== undefined && dailyCosts[dateKey] !== null) {
+                        const costEl = document.createElement('span');
+                        costEl.className = 'cal-cost';
+                        costEl.innerText = Number(dailyCosts[dateKey]).toFixed(2);
+                        cell.appendChild(costEl);
+                    }
+                }
             }
             frag.appendChild(cell);
         }
