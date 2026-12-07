@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,12 +29,17 @@ const (
 	cacheTTL      = 2 * time.Second
 	readTimeout   = 3 * time.Second
 
-	// 三档阶梯电价标准（按自然年累计用电量计算）
-	tier1Limit = 2160.0
-	tier2Limit = 3120.0
+	// 阶梯电价标准（区分供暖期与非供暖期）
 	tier1Price = 0.56
 	tier2Price = 0.61
 	tier3Price = 0.86
+
+	// 非供暖期：3月16日 - 11月14日（三档）
+	nonHeatingT1 = 1440.0
+	nonHeatingT2 = 2080.0
+
+	// 供暖期：11月15日 - 次年3月15日（两档）
+	heatingT1 = 1120.0
 )
 
 var (
@@ -114,28 +120,56 @@ func floatPtr(v float64) *float64 {
 	return &v
 }
 
-// calcTieredCost 根据自然年累计用电量计算三档阶梯电费
-func calcTieredCost(annualKwh float64) float64 {
-	kwh := math.Max(0.0, annualKwh)
-	var cost float64
-	if kwh <= tier1Limit {
-		cost = kwh * tier1Price
-	} else if kwh <= tier2Limit {
-		cost = tier1Limit*tier1Price + (kwh-tier1Limit)*tier2Price
-	} else {
-		cost = tier1Limit*tier1Price +
-			(tier2Limit-tier1Limit)*tier2Price +
-			(kwh-tier2Limit)*tier3Price
+// getBillingPeriod 根据日期返回 (周期类型, 唯一周期ID)
+func getBillingPeriod(dateStr string) (string, string) {
+	var y, m, d int
+	_, _ = fmt.Sscanf(dateStr[:10], "%d-%d-%d", &y, &m, &d)
+
+	isNonHeating := (m > 3 || (m == 3 && d >= 16)) && (m < 11 || (m == 11 && d <= 14))
+	if isNonHeating {
+		return "non_heating", fmt.Sprintf("%d-non_heating", y)
 	}
-	return roundTo(cost, 2)
+
+	startYear := y
+	if m < 11 || (m == 11 && d < 15) {
+		startYear = y - 1
+	}
+	return "heating", fmt.Sprintf("%d-heating", startYear)
 }
 
-// getCurrentTierPrice 获取当前年度累计电量所处的实时单价
-func getCurrentTierPrice(annualKwh float64) float64 {
-	if annualKwh <= tier1Limit {
+// calcPeriodCost 计算当前周期累计电费（保留精度，最后汇总时再四舍五入）
+func calcPeriodCost(periodType string, periodKwh float64) float64 {
+	kwh := math.Max(0.0, periodKwh)
+	if periodType == "heating" {
+		if kwh <= heatingT1 {
+			return kwh * tier1Price
+		}
+		return heatingT1*tier1Price + (kwh-heatingT1)*tier2Price
+	}
+
+	if kwh <= nonHeatingT1 {
+		return kwh * tier1Price
+	}
+	if kwh <= nonHeatingT2 {
+		return nonHeatingT1*tier1Price + (kwh-nonHeatingT1)*tier2Price
+	}
+	return nonHeatingT1*tier1Price +
+		(nonHeatingT2-nonHeatingT1)*tier2Price +
+		(kwh-nonHeatingT2)*tier3Price
+}
+
+// getCurrentTierPrice 获取当前周期累计电量所处的实时单价
+func getCurrentTierPrice(periodType string, periodKwh float64) float64 {
+	if periodType == "heating" {
+		if periodKwh <= heatingT1 {
+			return tier1Price
+		}
+		return tier2Price
+	}
+	if periodKwh <= nonHeatingT1 {
 		return tier1Price
 	}
-	if annualKwh <= tier2Limit {
+	if periodKwh <= nonHeatingT2 {
 		return tier2Price
 	}
 	return tier3Price
@@ -428,70 +462,70 @@ func syncAndReadStats(currentMeterKwh *float64, writeDisk bool) StatsResult {
 		}
 	}
 
-	// 1. 按自然年汇总各年总用电量，并计算本月过去每日电费
-	yearlyKwhMap := make(map[string]float64)
-	dailyCosts := make(map[string]float64)
-	var todayKwh, monthKwh, cumYearKwh float64
-
+	// 1. 按日期升序整理记录，确保同一计费周期内逐日累计顺序准确
+	sortedRecords := make([]Record, 0, len(store.Records))
 	for _, item := range store.Records {
 		if len(item.Date) < 10 {
 			continue
 		}
-		yr := item.Date[:4]
-		yearlyKwhMap[yr] += item.DailyKwh
+		sortedRecords = append(sortedRecords, item)
+	}
+	sort.Slice(sortedRecords, func(i, j int) bool {
+		return sortedRecords[i].Date < sortedRecords[j].Date
+	})
 
-		if yr == yearPrefix {
-			prevCost := calcTieredCost(cumYearKwh)
-			cumYearKwh += item.DailyKwh
-			if strings.HasPrefix(item.Date, monthPrefix) {
-				monthKwh += item.DailyKwh
-				if item.Date < today {
-					dayCost := roundTo(math.Max(0.0, calcTieredCost(cumYearKwh)-prevCost), 2)
-					dailyCosts[item.Date] = dayCost
-				}
+	// 2. 按电网供暖/非供暖周期逐日算费，同时按自然年/月/日汇总展示数据（含日历每日电费）
+	periodKwhMap := make(map[string]float64)
+	dailyCosts := make(map[string]float64)
+
+	var totalUsedKwh, yearKwh, monthKwh, todayKwh float64
+	var totalCost, yearCost, monthCost, todayCost float64
+
+	for _, item := range sortedRecords {
+		dateStr := item.Date[:10]
+		daily := math.Max(0.0, item.DailyKwh)
+
+		periodType, periodID := getBillingPeriod(dateStr)
+		prevKwh := periodKwhMap[periodID]
+		newKwh := prevKwh + daily
+		periodKwhMap[periodID] = newKwh
+
+		dayCost := math.Max(0.0, calcPeriodCost(periodType, newKwh)-calcPeriodCost(periodType, prevKwh))
+
+		totalUsedKwh += daily
+		totalCost += dayCost
+
+		if strings.HasPrefix(dateStr, yearPrefix) {
+			yearKwh += daily
+			yearCost += dayCost
+		}
+		if strings.HasPrefix(dateStr, monthPrefix) {
+			monthKwh += daily
+			monthCost += dayCost
+			if dateStr < today {
+				dailyCosts[dateStr] = roundTo(dayCost, 2)
 			}
 		}
-		if item.Date == today {
-			todayKwh = item.DailyKwh
+		if dateStr == today {
+			todayKwh = daily
+			todayCost = dayCost
 		}
 	}
 
-	yearKwh := roundTo(yearlyKwhMap[yearPrefix], 2)
-	monthKwh = roundTo(monthKwh, 2)
-	todayKwh = roundTo(todayKwh, 2)
-
-	var totalUsedSum float64
-	for _, v := range yearlyKwhMap {
-		totalUsedSum += v
-	}
-	totalUsedKwh := roundTo(totalUsedSum, 2)
-
-	// 2. 基于阶梯差值法精准计算 4 项电费
-	yearCost := calcTieredCost(yearKwh)
-	beforeTodayYearKwh := math.Max(0.0, yearKwh-todayKwh)
-	todayCost := roundTo(math.Max(0.0, yearCost-calcTieredCost(beforeTodayYearKwh)), 2)
-
-	beforeMonthYearKwh := math.Max(0.0, yearKwh-monthKwh)
-	monthCost := roundTo(math.Max(0.0, yearCost-calcTieredCost(beforeMonthYearKwh)), 2)
-
-	var pastYearsCost float64
-	for yr, kwh := range yearlyKwhMap {
-		if yr != yearPrefix {
-			pastYearsCost += calcTieredCost(kwh)
-		}
-	}
-	totalCost := roundTo(pastYearsCost+yearCost, 2)
+	// 3. 根据今天所处周期的累计电量，确定当前实时单价
+	todayPeriodType, todayPeriodID := getBillingPeriod(today)
+	currentPeriodKwh := periodKwhMap[todayPeriodID]
 
 	return StatsResult{
-		TotalKwh:     totalUsedKwh,
-		YearKwh:      yearKwh,
-		MonthKwh:     monthKwh,
-		TodayKwh:     todayKwh,
-		TotalCost:    totalCost,
-		YearCost:     yearCost,
-		MonthCost:    monthCost,
-		TodayCost:    todayCost,
-		CurrentPrice: getCurrentTierPrice(yearKwh),
+		TotalKwh:     roundTo(totalUsedKwh, 2),
+		YearKwh:      roundTo(yearKwh, 2),
+		MonthKwh:     roundTo(monthKwh, 2),
+		TodayKwh:     roundTo(todayKwh, 2),
+		TotalCost:    roundTo(totalCost, 2),
+		YearCost:     roundTo(yearCost, 2),
+		MonthCost:    roundTo(monthCost, 2),
+		TodayCost:    roundTo(todayCost, 2),
+		CurrentPrice: getCurrentTierPrice(todayPeriodType, currentPeriodKwh),
 		DailyCosts:   dailyCosts,
 	}
 }
