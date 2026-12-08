@@ -922,10 +922,8 @@ const htmlPage = `<!DOCTYPE html>
 
         /* 今天：主题蓝方框高亮 */
         .cal-cell.is-today {
-            border: 1.5px solid #1677ff;
             color: #1677ff;
             font-weight: 700;
-            background: rgba(22, 119, 255, 0.04);
         }
 
         /* 虚线横线到古诗词的距离与日历到虚线横线一致 */
