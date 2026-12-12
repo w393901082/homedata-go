@@ -1285,11 +1285,12 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	exePath, err := os.Executable()
-	if err != nil {
-		baseDir = "."
-	} else {
+	if envDir := os.Getenv("DATA_DIR"); envDir != "" {
+		baseDir = envDir
+	} else if exePath, err := os.Executable(); err == nil {
 		baseDir = filepath.Dir(exePath)
+	} else {
+		baseDir = "."
 	}
 	jsonPath = filepath.Join(baseDir, "data.json")
 
