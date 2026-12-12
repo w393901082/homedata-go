@@ -1,4 +1,4 @@
-name: Build Binaries
+name: Build Binaries and Docker Image
 
 on:
   workflow_dispatch:
@@ -24,10 +24,16 @@ jobs:
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o homedata-amd64 .
 
-      - name: Upload binaries
+      - name: Build and export Docker image (amd64)
+        run: |
+          docker build -t homedata:latest .
+          docker save -o homedata-docker-amd64.tar homedata:latest
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v6
         with:
           name: homedata-binaries
           path: |
             homedata-mipsle
             homedata-amd64
+            homedata-docker-amd64.tar
